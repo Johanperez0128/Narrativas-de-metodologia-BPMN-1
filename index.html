@@ -1,0 +1,135 @@
+const SHEET_NAMES = {
+  projects: 'Projects',
+  tasks: 'Tasks',
+  activity: 'Activity'
+};
+
+/* ---------- Utilidades de hoja ---------- */
+function getSheet_(name) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+    sheet.appendRow(['id', 'json', 'updatedAt']);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function readAll_(name) {
+  const sheet = getSheet_(name);
+  const values = sheet.getDataRange().getValues();
+  const rows = values.slice(1); // omite encabezado
+  const items = [];
+  rows.forEach(function (row) {
+    if (!row[0]) return;
+    try {
+      items.push(JSON.parse(row[1]));
+    } catch (e) {
+      // fila corrupta: se ignora
+    }
+  });
+  return items;
+}
+
+function findRowIndex_(sheet, id) {
+  const values = sheet.getDataRange().getValues();
+  for (let i = 1; i < values.length; i++) {
+    if (values[i][0] === id) return i + 1; // 1-indexado; fila 1 es encabezado
+  }
+  return -1;
+}
+
+function upsert_(name, obj) {
+  if (!obj || !obj.id) throw new Error('El objeto necesita un campo "id"');
+  const sheet = getSheet_(name);
+  const rowIndex = findRowIndex_(sheet, obj.id);
+  const now = Date.now();
+  obj.updatedAt = now;
+  const json = JSON.stringify(obj);
+  if (rowIndex === -1) {
+    sheet.appendRow([obj.id, json, now]);
+  } else {
+    sheet.getRange(rowIndex, 2, 1, 2).setValues([[json, now]]);
+  }
+  return obj;
+}
+
+function remove_(name, id) {
+  const sheet = getSheet_(name);
+  const rowIndex = findRowIndex_(sheet, id);
+  if (rowIndex !== -1) sheet.deleteRow(rowIndex);
+  return { id: id, deleted: rowIndex !== -1 };
+}
+
+// Elimina todas las filas cuyo JSON cumpla la condición (usado para cascada al borrar un proyecto)
+function removeWhere_(name, predicate) {
+  const sheet = getSheet_(name);
+  const values = sheet.getDataRange().getValues();
+  for (let i = values.length - 1; i >= 1; i--) {
+    try {
+      const obj = JSON.parse(values[i][1]);
+      if (predicate(obj)) sheet.deleteRow(i + 1);
+    } catch (e) { /* fila corrupta: se ignora */ }
+  }
+}
+
+function jsonResponse_(data) {
+  return ContentService.createTextOutput(JSON.stringify(data))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+/* ---------- Endpoints ---------- */
+
+// GET → devuelve todo el estado (proyectos, tarjetas, actividad)
+function doGet(e) {
+  const data = {
+    ok: true,
+    projects: readAll_(SHEET_NAMES.projects),
+    tasks: readAll_(SHEET_NAMES.tasks),
+    activity: readAll_(SHEET_NAMES.activity)
+  };
+  return jsonResponse_(data);
+}
+
+// POST → aplica una acción de escritura
+// body esperado: { action: "...", data: {...} } o { action: "...", id: "..." }
+function doPost(e) {
+  try {
+    const body = JSON.parse(e.postData.contents);
+    const action = body.action;
+    let result = null;
+
+    switch (action) {
+      case 'upsertProject':
+        result = upsert_(SHEET_NAMES.projects, body.data);
+        break;
+
+      case 'deleteProject':
+        remove_(SHEET_NAMES.projects, body.id);
+        removeWhere_(SHEET_NAMES.tasks, function (t) { return t.projectId === body.id; });
+        removeWhere_(SHEET_NAMES.activity, function (a) { return a.projectId === body.id; });
+        result = { id: body.id, deleted: true };
+        break;
+
+      case 'upsertTask':
+        result = upsert_(SHEET_NAMES.tasks, body.data);
+        break;
+
+      case 'deleteTask':
+        result = remove_(SHEET_NAMES.tasks, body.id);
+        break;
+
+      case 'addActivity':
+        result = upsert_(SHEET_NAMES.activity, body.data);
+        break;
+
+      default:
+        return jsonResponse_({ ok: false, error: 'Acción desconocida: ' + action });
+    }
+
+    return jsonResponse_({ ok: true, result: result });
+  } catch (err) {
+    return jsonResponse_({ ok: false, error: err.message });
+  }
+}
